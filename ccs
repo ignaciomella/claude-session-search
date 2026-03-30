@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""ccs — Claude Code Session Search.
+
+Fast full-text search across Claude Code session transcripts.
+Uses ripgrep for file-level matching, then Python for structured filtering.
+
+No external dependencies — uses Python stdlib only.
+Ripgrep is auto-detected (Claude Code bundled binary, system rg, or grep fallback).
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+__version__ = "0.1.0"
+
+# Default session directory
+DEFAULT_SESSIONS_DIR = Path.home() / ".claude" / "projects"
+
+# Claude Code bundles ripgrep inside its own binary (called via ARGV0=rg)
+_CLAUDE_BIN_PATTERN = str(Path.home() / ".local/share/claude/versions/*")
+
+
+def find_sessions_dir():
+    """Find the Claude Code sessions directory."""
+    d = Path(os.environ.get("CCS_SESSIONS_DIR", "")) if os.environ.get("CCS_SESSIONS_DIR") else DEFAULT_SESSIONS_DIR
+    if d.is_dir():
+        return d
+    print(f"Error: sessions directory not found: {d}", file=sys.stderr)
+    sys.exit(1)
+
+
+def _find_rg():
+    """Find ripgrep binary. Checks: system rg, Claude Code bundled binary."""
+    import shutil
+
+    # 1. System ripgrep
+    rg = shutil.which("rg")
+    if rg:
+        return [rg]
+
+    # 2. Claude Code bundled binary (ARGV0=rg trick)
+    bins = sorted(glob.glob(_CLAUDE_BIN_PATTERN), reverse=True)
+    for b in bins:
+        if os.path.isfile(b) and os.access(b, os.X_OK):
+            try:
+                result = subprocess.run(
+                    [b, "--version"],
+                    capture_output=True, text=True, timeout=5,
+                    env={**os.environ, "ARGV0": "rg"},
+                )
+                if "ripgrep" in result.stdout:
+                    return [b]  # will need ARGV0=rg in env
+            except (subprocess.TimeoutExpired, OSError):
+                continue
+
+    return None
+
+
+def _file_search_grep(pattern, sessions_dir):
+    """Fallback: use grep -rl (slower but always available)."""
+    cmd = ["grep", "-rl", "--include=*.jsonl", pattern, str(sessions_dir)]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        return [f for f in result.stdout.strip().split("\n") if f]
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return []
+
+
+def rg_search(pattern, sessions_dir, project_filter=None):
+    """Find JSONL files containing the pattern. Tries rg, falls back to grep."""
+    rg_cmd = _find_rg()
+
+    if rg_cmd:
+        cmd = rg_cmd + ["-l", "--no-messages", pattern, str(sessions_dir), "--glob", "*.jsonl"]
+        env = {**os.environ, "ARGV0": "rg"}
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
+            files = [f for f in result.stdout.strip().split("\n") if f]
+        except subprocess.TimeoutExpired:
+            print("Error: search timed out", file=sys.stderr)
+            sys.exit(1)
+    else:
+        # grep fallback
+        files = _file_search_grep(pattern, sessions_dir)
+
+    if project_filter:
+        pf = project_filter.lower()
+        files = [f for f in files if pf in Path(f).parent.name.lower()]
+
+    return files
+
+
+def extract_session_meta(filepath):
+    """Extract session metadata from a JSONL file (title, first timestamp, sessionId)."""
+    session_id = Path(filepath).stem
+    title = None
+    first_ts = None
+    first_prompt = None
+    project_dir = Path(filepath).parent.name
+
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                t = obj.get("type")
+
+                if t == "custom-title" and not title:
+                    title = obj.get("customTitle", "")
+
+                if t == "user" and not first_ts:
+                    first_ts = obj.get("timestamp", "")
+                    if not first_prompt:
+                        content = obj.get("message", {}).get("content", "")
+                        if isinstance(content, str):
+                            first_prompt = content[:80]
+
+                if title and first_ts:
+                    break
+    except OSError:
+        pass
+
+    return {
+        "session_id": session_id,
+        "title": title or first_prompt or "(untitled)",
+        "timestamp": first_ts or "",
+        "project": decode_project_path(project_dir),
+    }
+
+
+def decode_project_path(dirname):
+    """Convert encoded directory name back to a readable path.
+    e.g. '-home-igna-my-web-server' -> '~/my-web-server'
+    """
+    # Replace leading -home-<user>- with ~/
+    path = dirname.replace("-", "/")
+    home = str(Path.home())
+    home_slash = home + "/"
+    if path.startswith(home_slash) or path == home:
+        path = "~" + path[len(home):]
+    elif path.startswith("/home/"):
+        # Generic home replacement
+        parts = path.split("/")
+        if len(parts) >= 3:
+            path = "~" + "/" + "/".join(parts[3:])
+    return path or dirname
+
+
+def search_in_file(filepath, pattern, type_filter=None, since=None, context_chars=120):
+    """Search a single JSONL file for matching records. Returns list of match dicts."""
+    matches = []
+    pat = re.compile(re.escape(pattern), re.IGNORECASE)
+
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                t = obj.get("type")
+                if t not in ("user", "assistant"):
+                    continue
+
+                # Type filter
+                if type_filter and t != type_filter:
+                    continue
+
+                # Date filter
+                if since:
+                    ts = obj.get("timestamp", "")
+                    if ts and ts < since:
+                        continue
+
+                # Extract searchable text
+                msg = obj.get("message", {})
+                content = msg.get("content", "")
+
+                if isinstance(content, str):
+                    text = content
+                elif isinstance(content, list):
+                    # Assistant messages: extract text blocks only
+                    parts = []
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "text":
+                            parts.append(block.get("text", ""))
+                    text = "\n".join(parts)
+                else:
+                    continue
+
+                if not pat.search(text):
+                    continue
+
+                # Extract context around match
+                m = pat.search(text)
+                if m:
+                    start = max(0, m.start() - context_chars // 2)
+                    end = min(len(text), m.end() + context_chars // 2)
+                    snippet = text[start:end].replace("\n", " ")
+                    if start > 0:
+                        snippet = "..." + snippet
+                    if end < len(text):
+                        snippet = snippet + "..."
+                else:
+                    snippet = text[:context_chars]
+
+                matches.append({
+                    "type": t,
+                    "timestamp": obj.get("timestamp", ""),
+                    "snippet": snippet,
+                })
+    except OSError:
+        pass
+
+    return matches
+
+
+def format_timestamp(ts):
+    """Format ISO timestamp to a short display form."""
+    if not ts:
+        return "?"
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except (ValueError, TypeError):
+        return ts[:16]
+
+
+def format_results(results, pattern, verbose=False):
+    """Format search results for terminal output."""
+    if not results:
+        print("No matches found.")
+        return
+
+    total_matches = sum(len(r["matches"]) for r in results)
+    print(f"\n{total_matches} match{'es' if total_matches != 1 else ''} in {len(results)} session{'s' if len(results) != 1 else ''}\n")
+
+    pat = re.compile(f"({re.escape(pattern)})", re.IGNORECASE)
+
+    for r in results:
+        meta = r["meta"]
+        date = format_timestamp(meta["timestamp"])[:10]
+        title = meta["title"]
+        project = meta["project"]
+        sid = meta["session_id"][:8]
+
+        print(f"\033[1;35m{date}\033[0m  \033[1m{title}\033[0m  \033[2m[{project}]\033[0m")
+        if verbose:
+            print(f"  \033[2mresume: claude --resume {meta['session_id']}\033[0m")
+
+        for match in r["matches"]:
+            role_color = "\033[36m" if match["type"] == "user" else "\033[33m"
+            role_label = "you" if match["type"] == "user" else "claude"
+            time = format_timestamp(match["timestamp"])[11:]
+            snippet = match["snippet"]
+            # Highlight matches in snippet
+            snippet = pat.sub(r"\033[1;32m\1\033[0m", snippet)
+            print(f"  {role_color}[{role_label}]\033[0m \033[2m{time}\033[0m {snippet}")
+
+        print()
+
+
+def format_results_json(results):
+    """Output results as JSON for programmatic consumption."""
+    out = []
+    for r in results:
+        out.append({
+            "session_id": r["meta"]["session_id"],
+            "title": r["meta"]["title"],
+            "project": r["meta"]["project"],
+            "timestamp": r["meta"]["timestamp"],
+            "matches": r["matches"],
+        })
+    json.dump(out, sys.stdout, indent=2, ensure_ascii=False)
+    print()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="ccs",
+        description="Search Claude Code session transcripts.",
+        epilog="Examples:\n"
+               "  ccs RabbitMQ                    # search all sessions\n"
+               "  ccs 'backup script' --user      # only in your messages\n"
+               "  ccs 'docker compose' --assistant # only in Claude's responses\n"
+               "  ccs webhook --project lemps      # only in lemps project sessions\n"
+               "  ccs deploy --since 2026-03-01    # only recent sessions\n",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("pattern", help="Search pattern (case-insensitive)")
+    parser.add_argument("--user", "-u", action="store_true",
+                        help="Only search in user messages")
+    parser.add_argument("--assistant", "-a", action="store_true",
+                        help="Only search in assistant (Claude) messages")
+    parser.add_argument("--project", "-p", metavar="NAME",
+                        help="Filter by project directory name (substring match)")
+    parser.add_argument("--since", "-s", metavar="DATE",
+                        help="Only include messages after this date (YYYY-MM-DD)")
+    parser.add_argument("--limit", "-n", type=int, default=20,
+                        help="Max sessions to show (default: 20)")
+    parser.add_argument("--json", "-j", action="store_true",
+                        help="Output as JSON")
+    parser.add_argument("--verbose", "-v", action="store_true",
+                        help="Show resume commands")
+    parser.add_argument("--version", "-V", action="version",
+                        version=f"ccs {__version__}")
+
+    args = parser.parse_args()
+
+    if args.user and args.assistant:
+        print("Error: --user and --assistant are mutually exclusive", file=sys.stderr)
+        sys.exit(1)
+
+    type_filter = None
+    if args.user:
+        type_filter = "user"
+    elif args.assistant:
+        type_filter = "assistant"
+
+    since = None
+    if args.since:
+        since = args.since + "T00:00:00"
+
+    sessions_dir = find_sessions_dir()
+
+    # Phase 1: fast ripgrep to find candidate files
+    files = rg_search(args.pattern, sessions_dir, args.project)
+
+    if not files:
+        if args.json:
+            print("[]")
+        else:
+            print("No matches found.")
+        sys.exit(0)
+
+    # Phase 2: structured search within matching files
+    results = []
+    for filepath in files:
+        matches = search_in_file(filepath, args.pattern, type_filter, since)
+        if matches:
+            meta = extract_session_meta(filepath)
+            results.append({"meta": meta, "matches": matches})
+
+    # Sort by most recent first
+    results.sort(key=lambda r: r["meta"]["timestamp"], reverse=True)
+
+    # Apply limit
+    results = results[: args.limit]
+
+    # Output
+    if args.json:
+        format_results_json(results)
+    else:
+        format_results(results, args.pattern, args.verbose)
+
+
+if __name__ == "__main__":
+    main()

@@ -5,7 +5,7 @@ Fast full-text search across [Claude Code](https://docs.anthropic.com/en/docs/cl
 ## Features
 
 - **Fast**: Uses ripgrep for file-level matching (~70ms across 1000+ sessions), then Python for structured filtering
-- **Filter by speaker**: Search only your messages (`--user`) or Claude's responses (`--assistant`)
+- **Filter by speaker**: Search only your messages (`--user`) or Claude's responses (`--assistant`). The `--user` filter is smart — it excludes tool results (bash output, file reads) that are stored as user records in the JSONL format
 - **Filter by project**: Narrow results to a specific project directory (`--project`)
 - **Filter by date**: Only include recent sessions (`--since`)
 - **Zero dependencies**: Python stdlib only. Auto-detects ripgrep (system install or Claude Code bundled binary), falls back to grep
@@ -95,15 +95,15 @@ If you use Claude Code, you can create a skill that wraps `ccs` for natural lang
 "Search in the lemps project for cron setup"
 ```
 
-See `skill/` directory for the skill definition.
+See the [skill example](skill-example.md) for a ready-to-use skill definition you can drop into `~/.claude/skills/search-sessions/SKILL.md`.
 
 ## Session file format
 
 Claude Code stores sessions as JSONL files in `~/.claude/projects/<encoded-path>/`:
 
 - Each line is a JSON record with a `type` field
-- `type: "user"` — user message, `message.content` is a string
-- `type: "assistant"` — Claude response, `message.content` is a list of content blocks
+- `type: "user"` — user message (`message.content` is a string) or tool result (`message.content` is a list with `tool_result` blocks)
+- `type: "assistant"` — Claude response, `message.content` is a list of content blocks (text, thinking, tool_use)
 - `type: "custom-title"` — session rename event with `customTitle` field
 - Records include `sessionId`, `timestamp`, `cwd`, `gitBranch`
 

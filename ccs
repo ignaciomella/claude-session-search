@@ -194,8 +194,21 @@ def search_in_file(filepath, pattern, type_filter=None, since=None, context_char
                 content = msg.get("content", "")
 
                 if isinstance(content, str):
+                    # String content = actual human-typed message
+                    # Skip system-injected content when filtering by --user
+                    if type_filter == "user" and (
+                        content.startswith("<command-message>")
+                        or content.startswith("<local-command-caveat>")
+                        or content.startswith("<system-reminder>")
+                        or content.startswith("Base directory for this skill:")
+                    ):
+                        continue
                     text = content
                 elif isinstance(content, list):
+                    # List content on "user" records = tool results (bash output,
+                    # file reads, etc.) — skip these when filtering by --user
+                    if type_filter == "user":
+                        continue
                     # Assistant messages: extract text blocks only
                     parts = []
                     for block in content:
